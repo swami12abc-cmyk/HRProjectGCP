@@ -1,0 +1,104 @@
+$y = @'
+name: Rollback Cloud Run to a previous revision
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Environment to roll back"
+        required: true
+        type: choice
+        options: [dev, sandbox, uat, production]
+      revision:
+        description: "Revision to restore (leave empty = previous revision)"
+        required: false
+        type: string
+      reason:
+        description: "Incident / reason (audit)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  rollback:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.target }}          # uat/production need approval
+    concurrency:
+      group: deploy-${{ inputs.target }}
+      cancel-in-progress: false
+    env:
+      REGION: ${{ vars.GCP_REGION }}
+      BUCKET: ${{ vars.RELEASE_BUCKET }}
+      TARGET: ${{ inputs.target }}
+      REV_IN: ${{ inputs.revision }}
+      REASON: ${{ inputs.reason }}
+    steps:
+      - name: Map environment to service
+        run: |
+          case "$TARGET" in
+            dev) S=hr-agentic-dev ;; sandbox) S=hr-agentic-sandbox ;;
+            uat) S=hr-agentic-uat ;; production) S=hr-agentic-prod ;;
+            *) echo "Unsupported"; exit 1 ;;
+          esac
+          echo "SERVICE=$S" >> $GITHUB_ENV
+
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Show revisions and current traffic (before)
+        run: |
+          gcloud run revisions list --service "$SERVICE" --region "$REGION" --sort-by="~metadata.creationTimestamp" --limit=5
+          gcloud run services describe "$SERVICE" --region "$REGION" --format="yaml(status.traffic)"
+
+      - name: Choose revision to restore
+        run: |
+          CURRENT=$(gcloud run services describe "$SERVICE" --region "$REGION" --format="value(status.traffic[0].revisionName)")
+          if [ -n "$REV_IN" ]; then
+            REV="$REV_IN"
+          else
+            REV=$(gcloud run revisions list --service "$SERVICE" --region "$REGION" --sort-by="~metadata.creationTimestamp" --format="value(metadata.name)" | grep -v -x "$CURRENT" | head -n 1)
+          fi
+          [ -n "$REV" ] || { echo "::error::No previous revision found"; exit 1; }
+          gcloud run revisions describe "$REV" --region "$REGION" >/dev/null
+          echo "CURRENT=$CURRENT" >> $GITHUB_ENV
+          echo "REV=$REV" >> $GITHUB_ENV
+          echo "Rolling back $SERVICE: $CURRENT -> $REV"
+
+      - name: Shift 100% traffic (rollback)
+        run: gcloud run services update-traffic "$SERVICE" --region "$REGION" --to-revisions "$REV=100"
+
+      - name: Get service URL
+        id: url
+        run: echo "url=$(gcloud run services describe "$SERVICE" --region "$REGION" --format='value(status.url)')" >> "$GITHUB_OUTPUT"
+
+      - name: Get ID token
+        id: idtoken
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+          token_format: id_token
+          id_token_audience: ${{ steps.url.outputs.url }}
+          id_token_include_email: true
+
+      - name: Health check after rollback
+        run: |
+          curl --fail --retry 8 --retry-delay 5 --retry-all-errors \
+            -H "Authorization: Bearer ${{ steps.idtoken.outputs.id_token }}" \
+            "${{ steps.url.outputs.url }}/health"
+
+      - name: Save rollback record
+        if: always()
+        run: |
+          TS=$(date -u +%Y%m%dT%H%M%SZ)
+          printf '{"environment":"%s","service":"%s","from":"%s","to":"%s","reason":"%s","status":"%s","run":"%s/%s/actions/runs/%s","actor":"%s","time_utc":"%s"}\n' \
+            "$TARGET" "$SERVICE" "$CURRENT" "$REV" "$REASON" "${{ job.status }}" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_ACTOR" "$TS" > rollback.json
+          cat rollback.json
+          gcloud storage cp rollback.json "gs://${BUCKET}/${TARGET}/rollbacks/${TS}.json"
+'@
+[IO.File]::WriteAllText("$PWD\.github\workflows\rollback.yml", $y)
