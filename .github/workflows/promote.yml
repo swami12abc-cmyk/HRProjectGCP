@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       image_tag:
-        description: "Exact Git commit SHA image tag already built in DEV"
+        description: "Full commit SHA already deployed in the previous environment"
         required: true
         type: string
       target:
@@ -20,49 +20,85 @@ jobs:
   promote:
     runs-on: ubuntu-latest
     environment: ${{ inputs.target }}
+    concurrency:
+      group: deploy-${{ inputs.target }}
+      cancel-in-progress: false
     env:
-      REGION: ${{ vars.GCP_REGION }}
       PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+      REGION: ${{ vars.GCP_REGION }}
       AR_REPOSITORY: ${{ vars.AR_REPOSITORY }}
-      RELEASE_BUCKET: ${{ vars.RELEASE_BUCKET }}
+      BUCKET: ${{ vars.RELEASE_BUCKET }}
+      TARGET: ${{ inputs.target }}
+      TAG: ${{ inputs.image_tag }}
     steps:
-      - uses: actions/checkout@v4
-      - id: auth
-        uses: google-github-actions/auth@v2
+      - name: Map environment to service, runtime SA and previous env
+        run: |
+          case "$TARGET" in
+            sandbox)    echo "SERVICE=hr-agentic-sandbox" >> $GITHUB_ENV; echo "SA_ENV=sandbox" >> $GITHUB_ENV; echo "PREV_ENV=dev" >> $GITHUB_ENV ;;
+            uat)        echo "SERVICE=hr-agentic-uat"     >> $GITHUB_ENV; echo "SA_ENV=uat"     >> $GITHUB_ENV; echo "PREV_ENV=sandbox" >> $GITHUB_ENV ;;
+            production) echo "SERVICE=hr-agentic-prod"    >> $GITHUB_ENV; echo "SA_ENV=prod"    >> $GITHUB_ENV; echo "PREV_ENV=uat" >> $GITHUB_ENV ;;
+            *) echo "Unsupported environment"; exit 1 ;;
+          esac
+
+      - uses: google-github-actions/auth@v2
         with:
           workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
           service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
       - uses: google-github-actions/setup-gcloud@v2
-      - name: Select service
-        shell: bash
+
+      - name: Gate - image must have passed the previous environment
         run: |
-          case "${{ inputs.target }}" in
-            sandbox) echo "SERVICE=hr-agentic-sandbox" >> "$GITHUB_ENV" ;;
-            uat) echo "SERVICE=hr-agentic-uat" >> "$GITHUB_ENV" ;;
-            production) echo "SERVICE=hr-agentic-production" >> "$GITHUB_ENV" ;;
-            *) echo "Unsupported environment"; exit 1 ;;
-          esac
-      - name: Verify image exists
+          if ! gcloud storage objects describe "gs://${BUCKET}/${PREV_ENV}/releases/${TAG}.json" >/dev/null 2>&1; then
+            echo "::error::Tag ${TAG} was never released to ${PREV_ENV}. Promote in order: dev -> sandbox -> uat -> production."
+            exit 1
+          fi
+
+      - name: Verify image exists (no rebuild)
         run: |
-          IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPOSITORY}/hr-agent:${{ inputs.image_tag }}"
+          IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPOSITORY}/hr-agent:${TAG}"
           gcloud artifacts docker images describe "$IMAGE" >/dev/null
           echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
-      - name: Deploy exact existing image
+
+      - name: Remember current revision (for rollback)
+        run: |
+          PREV=$(gcloud run services describe "$SERVICE" --region "$REGION" --format='value(status.latestReadyRevisionName)' 2>/dev/null || true)
+          echo "PREV=${PREV:-none}" >> "$GITHUB_ENV"
+
+      - name: Deploy exact same image (private)
         run: |
           gcloud run deploy "$SERVICE" \
             --image "$IMAGE" \
             --region "$REGION" \
-            --platform managed \
-            --allow-unauthenticated \
-            --set-env-vars "APP_ENV=${{ inputs.target }}" \
+            --service-account "hr-run-${SA_ENV}@${PROJECT_ID}.iam.gserviceaccount.com" \
+            --no-allow-unauthenticated \
+            --min-instances 0 --max-instances 2 \
+            --set-env-vars "APP_ENV=${TARGET},APP_VERSION=${TAG}" \
+            --labels "env=${TARGET},app=hr-agentic" \
             --quiet
-      - name: Verify deployment
+
+      - name: Get service URL
+        id: url
+        run: echo "url=$(gcloud run services describe "$SERVICE" --region "$REGION" --format='value(status.url)')" >> "$GITHUB_OUTPUT"
+
+      - name: Get ID token
+        id: idtoken
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+          token_format: id_token
+          id_token_audience: ${{ steps.url.outputs.url }}
+          id_token_include_email: true
+
+      - name: Health check
         run: |
-          URL="$(gcloud run services describe "$SERVICE" --region "$REGION" --format='value(status.url)')"
-          curl --fail --retry 8 --retry-delay 5 "$URL/health"
-      - name: Record release
+          curl --fail --retry 8 --retry-delay 5 --retry-all-errors \
+            -H "Authorization: Bearer ${{ steps.idtoken.outputs.id_token }}" \
+            "${{ steps.url.outputs.url }}/health"
+
+      - name: Save release record
+        if: success()
         run: |
-          printf '{"environment":"%s","image":"%s","commit":"%s"}\n' \
-            "${{ inputs.target }}" "$IMAGE" "${{ inputs.image_tag }}" > release-manifest.json
-          gcloud storage cp release-manifest.json \
-            "gs://${RELEASE_BUCKET}/${{ inputs.target }}/releases/${{ inputs.image_tag }}.json"
+          printf '{"environment":"%s","image":"%s","commit":"%s","previous_revision":"%s","run":"%s/%s/actions/runs/%s","actor":"%s","time_utc":"%s"}\n' \
+            "$TARGET" "$IMAGE" "$TAG" "$PREV" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_ACTOR" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > release.json
+          gcloud storage cp release.json "gs://${BUCKET}/${TARGET}/releases/${TAG}.json"
