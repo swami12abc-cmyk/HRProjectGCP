@@ -6,53 +6,106 @@ on:
 
 permissions:
   contents: read
-  id-token: write
+  id-token: write          # lets GitHub request a WIF token
+
+concurrency:
+  group: deploy-dev
+  cancel-in-progress: false   # never stop a deploy half-way
 
 env:
+  PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
   REGION: ${{ vars.GCP_REGION }}
   AR_REPOSITORY: ${{ vars.AR_REPOSITORY }}
+  BUCKET: ${{ vars.RELEASE_BUCKET }}
   SERVICE: hr-agentic-dev
-  PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+  RUNTIME_SA: hr-run-dev@${{ vars.GCP_PROJECT_ID }}.iam.gserviceaccount.com
+  BUILD_SA: projects/${{ vars.GCP_PROJECT_ID }}/serviceAccounts/hr-build@${{ vars.GCP_PROJECT_ID }}.iam.gserviceaccount.com
+  BUILD_BUCKET: hr-agentic-build-${{ vars.GCP_PROJECT_ID }}
 
 jobs:
   build-deploy:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: pip
       - run: pip install -r requirements-dev.txt
       - run: pytest -v
-      - id: auth
+
+      - name: Login to GCP (WIF, no keys)
         uses: google-github-actions/auth@v2
         with:
           workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
           service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
       - uses: google-github-actions/setup-gcloud@v2
-      - name: Configure Artifact Registry
-        run: gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
-      - name: Build remotely and push immutable commit image
+
+      - name: Image name = commit SHA
+        run: echo "IMAGE=${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPOSITORY}/hr-agent:${GITHUB_SHA}" >> "$GITHUB_ENV"
+
+      - name: Skip build if image already exists
+        id: exists
         run: |
-          IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPOSITORY}/hr-agent:${GITHUB_SHA}"
-          gcloud builds submit --tag "$IMAGE" .
-          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
-      - name: Deploy DEV
+          if gcloud artifacts docker images describe "$IMAGE" >/dev/null 2>&1; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"; echo "Image exists - not rebuilding"
+          fi
+
+      - name: Build in Cloud Build and push to Artifact Registry
+        if: steps.exists.outputs.skip != 'true'
+        run: |
+          gcloud builds submit . \
+            --project "$PROJECT_ID" \
+            --region "$REGION" \
+            --tag "$IMAGE" \
+            --service-account "$BUILD_SA" \
+            --gcs-source-staging-dir "gs://${BUILD_BUCKET}/source" \
+            --gcs-log-dir "gs://${BUILD_BUCKET}/logs"
+
+      - name: Remember current revision (for rollback)
+        run: |
+          PREV=$(gcloud run services describe "$SERVICE" --region "$REGION" --format='value(status.latestReadyRevisionName)' 2>/dev/null || true)
+          echo "PREV=${PREV:-none}" >> "$GITHUB_ENV"
+
+      - name: Deploy DEV (private)
         run: |
           gcloud run deploy "$SERVICE" \
             --image "$IMAGE" \
             --region "$REGION" \
-            --platform managed \
-            --allow-unauthenticated \
-            --set-env-vars "APP_ENV=dev" \
+            --service-account "$RUNTIME_SA" \
+            --no-allow-unauthenticated \
+            --min-instances 0 --max-instances 2 \
+            --set-env-vars "APP_ENV=dev,APP_VERSION=${GITHUB_SHA}" \
+            --labels "env=dev,app=hr-agentic" \
             --quiet
-      - name: Verify DEV
+
+      - name: Get service URL
+        id: url
+        run: echo "url=$(gcloud run services describe "$SERVICE" --region "$REGION" --format='value(status.url)')" >> "$GITHUB_OUTPUT"
+
+      - name: Get ID token to call private service
+        id: idtoken
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+          token_format: id_token
+          id_token_audience: ${{ steps.url.outputs.url }}
+          id_token_include_email: true
+
+      - name: Health check
         run: |
-          URL="$(gcloud run services describe "$SERVICE" --region "$REGION" --format='value(status.url)')"
-          curl --fail --retry 8 --retry-delay 5 "$URL/health"
-      - name: Save release manifest to GCS
+          curl --fail --retry 8 --retry-delay 5 --retry-all-errors \
+            -H "Authorization: Bearer ${{ steps.idtoken.outputs.id_token }}" \
+            "${{ steps.url.outputs.url }}/health"
+
+      - name: Save release record to GCS
+        if: success()
         run: |
-          BUCKET="${{ vars.RELEASE_BUCKET }}"
-          printf '{"environment":"dev","image":"%s","commit":"%s"}\n' "$IMAGE" "$GITHUB_SHA" > release-manifest.json
-          gcloud storage cp release-manifest.json "gs://${BUCKET}/dev/releases/${GITHUB_SHA}.json"
+          cat > release.json <<EOF
+          {"environment":"dev","image":"$IMAGE","commit":"$GITHUB_SHA","previous_revision":"$PREV",
+           "run":"$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID","actor":"$GITHUB_ACTOR",
+           "time_utc":"$(date -u +%Y-%m-%dT%H:%M:%SZ)"}
+          EOF
+          gcloud storage cp release.json "gs://${BUCKET}/dev/releases/${GITHUB_SHA}.json"
