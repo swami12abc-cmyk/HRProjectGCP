@@ -3,3 +3,15 @@ __pycache__/
 .venv/
 .git/
 *.pyc
+
+.venv*/
+*.log
+tests/
+.github/
+scripts/
+
+.venv*/
+*.log
+tests/
+.github/
+scripts/

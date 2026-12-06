@@ -1,0 +1,6 @@
+.gcloudignore
+.git
+.github/
+tests/
+scripts/
+#!include:.gitignore
