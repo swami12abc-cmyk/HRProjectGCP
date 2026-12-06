@@ -4,3 +4,8 @@ __pycache__/
 .coverage
 .env
 *.pyc
+
+*.log
+.venv*/
+.pytest_cache/
+__pycache__/
